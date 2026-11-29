@@ -695,6 +695,8 @@ _user32.MonitorFromPoint.restype = wt.HANDLE
 _user32.MonitorFromPoint.argtypes = [wt.POINT, wt.DWORD]
 _user32.GetMonitorInfoW.argtypes = [wt.HANDLE, ctypes.c_void_p]
 _user32.SetWindowRgn.argtypes = [wt.HWND, wt.HANDLE, wt.BOOL]
+_user32.InvalidateRect.argtypes = [wt.HWND, ctypes.c_void_p, wt.BOOL]
+_user32.UpdateWindow.argtypes = [wt.HWND]
 _user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
 _gdi32.CreateRoundRectRgn.restype = wt.HANDLE
 _gdi32.CreateSolidBrush.restype = wt.HANDLE
@@ -718,8 +720,8 @@ WS_MINIMIZEBOX, WS_MAXIMIZEBOX = 0x00020000, 0x00010000
 WS_MINIMIZE, WS_MAXIMIZE = 0x20000000, 0x01000000
 WS_POPUP, WS_CHILD, WS_CLIPCHILDREN = 0x80000000, 0x40000000, 0x02000000
 WS_EX_TOOLWINDOW, WS_EX_APPWINDOW = 0x00000080, 0x00040000
-SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE, SWP_FRAMECHANGED = 0x1, 0x2, 0x10, 0x20
-HWND_TOP = 0
+SWP_NOSIZE, SWP_NOMOVE, SWP_NOZORDER, SWP_NOACTIVATE, SWP_FRAMECHANGED = 0x1, 0x2, 0x4, 0x10, 0x20
+HWND_TOP, HWND_TOPMOST, HWND_NOTOPMOST = 0, -1, -2
 
 VIEW_SIZES = {"compact": (226, 92), "full": (392, 820)}       # in DIPs (scaled for DPI)
 MARGIN = 24
@@ -794,8 +796,13 @@ class DesktopWidget:
         self.edge = None                              # the Edge app window (child of the host)
         self._wndproc = None
         self.view = "compact"
+        self.animating = False                        # a size transition is running
+        self.want_view = None                         # newest view the page asked for mid-flight
+        self.flight_clip = None                       # last clip a turned-around flight drew
         self.fg_at_show = None                        # foreground window when we popped up
+        self.fg_lost_at = 0.0                         # first tick we saw the page unfocused
         self.lock = threading.Lock()
+        self.away_evt = threading.Event()             # fires the moment the widget is deactivated
         cfg = load_cfg()
         self.anchor = cfg.get("anchor")               # top-left of the compact widget, physical px
         self.cap = None                               # height of Edge's own title strip, physical px
@@ -831,24 +838,84 @@ class DesktopWidget:
             return None
         return int(x), int(y)
 
-    def _place(self, view, activate=False):
+    def _target_rect(self, view):
+        """Where and how big the window should be for a view, kept on screen."""
         s = self._scale()
+        cw = int(VIEW_SIZES["compact"][0] * s)
         w, h = (int(v * s) for v in VIEW_SIZES[view])
         anchor = self._valid_anchor()
         if anchor is None:
             l, t, r, b = self._work_area()
-            anchor = (r - int(VIEW_SIZES["compact"][0] * s) - int(MARGIN * s), t + int(MARGIN * s))
+            anchor = (r - cw - int(MARGIN * s), t + int(MARGIN * s))
             self.anchor = list(anchor)
         x, y = anchor
         l, t, r, b = self._work_area((x + 20, y + 20))
         h = min(h, b - t - int(8 * s))                # never taller than the screen
+        if view != "compact":
+            x -= (w - cw) // 2                        # the panel opens around the card's centre
         x = max(l, min(x, r - w))                     # keep the whole widget on screen
         y = max(t, min(y, b - h))
+        return x, y, w, h
+
+    def _clip(self, l, t, r, b):
+        d = int(2 * CORNER_RADIUS * self._scale())
+        _user32.SetWindowRgn(self.hwnd, _gdi32.CreateRoundRectRgn(l, t, r + 1, b + 1, d, d), True)
+
+    def _fill(self, old, new, dl, dt):
+        """Ask the page to paint the strips the growing clip just uncovered (child coordinates)."""
+        ol, ot, orr, ob = old
+        nl, nt, nr, nb = new
+        strips = []
+        if nl < ol:
+            strips.append((dl + nl, dt + nt, dl + ol + 1, dt + nb + 1))
+        if nr > orr:
+            strips.append((dl + orr, dt + nt, dl + nr + 1, dt + nb + 1))
+        if nb > ob:
+            strips.append((dl + nl, dt + ob, dl + nr + 1, dt + nb + 1))
+        for l, t, r, b in strips:
+            _user32.InvalidateRect(self.edge, ctypes.byref(wt.RECT(l, t, r, b)), False)
+
+    def _warm(self):
+        """Make the page paint its surface before the clip starts moving. Edge parks the backing
+        store of a window that sat idle for a long time, and the first frames of the animation
+        would then show nothing at all -- the page has to be nudged, not the Edge frame."""
+        try:
+            page = self._page_hwnd() or self.edge
+            _user32.InvalidateRect(page, None, False)
+            _user32.UpdateWindow(page)
+        except Exception:
+            pass
+
+    def _edge_to(self, w, h):
+        """Hand the Edge child the size of a w x h page right now, without the settle loop."""
+        dl, dt, dr, db = self._frame_offsets()
+        _user32.SetWindowPos(self.edge, None, -dl, -dt, w + dl + dr, h + dt + db,
+                             SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+        return dl, dt                              # where the page sits inside Edge's frame
+
+    def _place(self, view, activate=False):
+        x, y, w, h = self._target_rect(view)
         flags = SWP_FRAMECHANGED | (0 if activate else SWP_NOACTIVATE)
-        after = HWND_TOP if activate else self._insert_after()
-        if after is None:
-            flags |= 0x4                              # SWP_NOZORDER
-        _user32.SetWindowPos(self.hwnd, after, x, y, w, h, flags)
+        if view == "compact" and not activate:
+            # Landing after a fold: leave the topmost band the flight borrowed, then tuck the
+            # card back above the desktop in the same breath. HWND_NOTOPMOST alone would park
+            # it over every app until the next guard tick.
+            _user32.SetWindowPos(self.hwnd, HWND_NOTOPMOST, x, y, w, h, flags)
+            after = self._insert_after()
+            if after is not None:
+                _user32.SetWindowPos(self.hwnd, after, 0, 0, 0, 0,
+                                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+        else:
+            if activate:
+                # The fold flies in the topmost band; a re-open must drop out of it, or the
+                # panel would keep floating above every app. HWND_TOP alone does not demote.
+                _user32.SetWindowPos(self.hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+            after = HWND_TOP if activate else self._insert_after()
+            if after is None:
+                flags |= SWP_NOZORDER
+            _user32.SetWindowPos(self.hwnd, after, x, y, w, h, flags)
+        self._clip(0, 0, w, h)                        # clip before anything can paint a stale shape
         if _user32.IsZoomed(self.edge) or _user32.IsIconic(self.edge):
             _user32.ShowWindow(self.edge, 4)          # back to a normal window, without activating
         # Edge surrounds the page with its own title strip and borders. Shift and size the Edge
@@ -856,7 +923,8 @@ class DesktopWidget:
         dl, dt, dr, db = self._frame_offsets()
         ew, eh = w + dl + dr, h + dt + db
         for _ in range(4):
-            _user32.SetWindowPos(self.edge, None, -dl, -dt, ew, eh, 0x4 | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+            _user32.SetWindowPos(self.edge, None, -dl, -dt, ew, eh,
+                                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED)
             time.sleep(0.12)
             now = self._frame_offsets()
             er = wt.RECT()
@@ -866,20 +934,122 @@ class DesktopWidget:
                 break
             dl, dt = now[:2]                          # Edge paints up to 1 px less than its page area
             ew, eh = ew + max(0, w + 1 - pw), eh + max(0, h + 1 - ph)
-        d = int(2 * CORNER_RADIUS * s)
-        rgn = _gdi32.CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d)
-        _user32.SetWindowRgn(self.hwnd, rgn, True)
         if activate:
             self._force_foreground()
         threading.Thread(target=self._publish_corners, args=(x, y, w, h), daemon=True).start()
 
+    ANIM_OPEN, ANIM_CLOSE = 0.30, 0.26               # seconds the whole unfold / fold takes
+
+    def _animate(self, view, activate=False):
+        """Unfold the visible *shape* of the window, not the window itself: the card stretches
+        left and right into a bar, then the bar drops down; closing walks that path backwards.
+        Only the window region moves. The window keeps its final rectangle and the page keeps its
+        final layout for the whole flight, so Edge never reflows or repaints its surface and
+        Windows never has a window resize to chase -- that resizing is what made the old
+        animation blink out on slower engines and on animated-wallpaper desktops.
+
+        A newer view request turns the flight around mid-air: the leg below stops, and the
+        successor starts from the exact clip on screen instead of finishing the wrong landing."""
+        with self.lock:
+            if not self.alive():
+                self.animating = False
+                return
+            self.animating = True
+            resumed = self.flight_clip                # the clip a turned-around flight stopped at
+            self.flight_clip = None
+            try:
+                x0, y0, w0, h0 = self._rect()
+                x, y, w, h = self._target_rect(view)
+                log(f"anim {view}: {w0}x{h0}@{x0},{y0} -> {w}x{h}@{x},{y}"
+                    f"{' (instant)' if (x, y, w, h) == (x0, y0, w0, h0) else ''}"
+                    f"{' (resume)' if resumed else ''}")
+                if (x, y, w, h) == (x0, y0, w0, h0):
+                    self._place(view, activate)
+                    return
+                self._warm()
+                opening = w * h > w0 * h0
+                if opening:
+                    self._edge_to(w, h)               # page takes the panel layout up front
+                    if activate:
+                        _user32.SetWindowPos(self.hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+                    _user32.SetWindowPos(self.hwnd, HWND_TOP if activate else None, x, y, w, h,
+                                         SWP_NOACTIVATE | (0 if activate else SWP_NOZORDER))
+                    dl, dt = self._frame_offsets()[:2]
+                    if resumed:                       # ball caught in the air: straight back out
+                        start = resumed
+                        legs = [((0, 0, w, h), self.ANIM_OPEN * .8)]
+                    else:
+                        start = (x0 - x, y0 - y, x0 - x + w0, y0 - y + h0)   # the card's outline
+                        legs = [((0, 0, w, y0 - y + h0), self.ANIM_OPEN * .45),  # widen
+                                ((0, 0, w, h), self.ANIM_OPEN * .55)]            # then drop down
+                else:
+                    # Show Desktop (Win+D or the taskbar's far-right button) hands the desktop a
+                    # shell window (WinUIDesktopWin32WindowClass) that sits above the whole normal
+                    # band. HWND_TOP cannot climb over it, so the fold would play behind the
+                    # wallpaper and only the landed card would show. Topmost beats every band;
+                    # the flight is short, and _place() drops back onto the desktop layer at the
+                    # end, so the card never floats over other apps afterwards.
+                    _user32.SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+                    cx, cy = x - x0, y - y0           # where the card sits inside this window
+                    if resumed:                       # clicked away mid-open: fold back from here
+                        start = resumed
+                        legs = [((cx, cy, cx + w, cy + h), self.ANIM_CLOSE * .85)]
+                    else:
+                        start = (0, 0, w0, h0)
+                        legs = [((0, 0, w0, cy + h), self.ANIM_CLOSE * .55),   # roll up into the bar
+                                ((cx, cy, cx + w, cy + h), self.ANIM_CLOSE * .45)]  # narrow into card
+                    dl, dt = 0, 0
+                self._clip(*start)
+                self.flight_clip = start
+                l, t, r, b = start
+                turned = False
+                for (tl, tt, tr, tb), dur in legs:
+                    t0 = time.time()
+                    k = 0.0
+                    while True:
+                        k = min(1.0, (time.time() - t0) / dur)
+                        # open with a quick, confident ease-out; close with an ease-in-out
+                        e = 1 - (1 - k) ** 3 if opening else \
+                            (4 * k ** 3 if k < .5 else 1 - (-2 * k + 2) ** 3 / 2)
+                        nl, nt = int(round(l + (tl - l) * e)), int(round(t + (tt - t) * e))
+                        nr, nb = int(round(r + (tr - r) * e)), int(round(b + (tb - b) * e))
+                        self._clip(nl, nt, nr, nb)
+                        if opening:
+                            self._fill((l, t, r, b), (nl, nt, nr, nb), dl, dt)
+                        l, t, r, b = nl, nt, nr, nb
+                        self.flight_clip = (nl, nt, nr, nb)
+                        if self.want_view is not None and self.want_view != view:
+                            turned = True                 # a newer request takes over from here
+                            break
+                        if k >= 1:
+                            break
+                        time.sleep(1 / 60)
+                    if turned:
+                        break
+                if turned:
+                    log(f"anim {view}: turned around at {self.flight_clip}")
+                    return
+                self.flight_clip = None
+                self._place(view, activate)
+            except Exception:
+                log(f"view animation failed: {sys.exc_info()[1]}")
+                self.flight_clip = None
+                self._place(view, activate)                # land on the target size anyway
+            finally:
+                self.animating = False
+
     def _force_foreground(self):
         """Windows only lets the active app hand over focus; briefly share its input queue
-        (AttachThreadInput) so the request is honoured."""
+        (AttachThreadInput) so the request is honoured. If the user already clicked away while
+        the panel was still unfolding, the focus stays where they put it."""
         h = self.hwnd
         k32 = ctypes.WinDLL("kernel32")
         try:
             fg = _user32.GetForegroundWindow()
+            if fg and fg != h and fg != self.fg_at_show:
+                return                                    # clicked away mid-flight: don't steal
             fg_tid = _user32.GetWindowThreadProcessId(fg, None) if fg else 0
             me = k32.GetCurrentThreadId()
             attached = bool(fg_tid and fg_tid != me and _user32.AttachThreadInput(me, fg_tid, True))
@@ -967,14 +1137,16 @@ class DesktopWidget:
                     self._place(self.view, activate=False)
 
     def _insert_after(self):
-        """Window to insert ours *below*: the one just above the desktop window."""
+        """Window to insert ours *below*: the one just above the desktop window. Never returns
+        HWND_BOTTOM: sinking under the desktop leaves the widget invisible until some later tick
+        drags it back, which looks exactly like the panel vanishing and the card appearing later."""
         desk = desktop_window()
         if not desk:
-            return wt.HWND(1)                         # HWND_BOTTOM
+            return None                               # desktop unknown: leave the z-order alone
         prev = _user32.GetWindow(desk, 3)             # GW_HWNDPREV
         if prev == self.hwnd:
             return None                               # already sitting right above the desktop
-        return prev or wt.HWND(1)
+        return prev or HWND_TOP                       # desktop is topmost: we go above it
 
     # ---------------------------------------------------------------- lifecycle
     def launch(self, url):
@@ -1012,6 +1184,8 @@ class DesktopWidget:
         ready = threading.Event()
 
         def proc(hwnd, msg, wp, lp):
+            if msg == 0x0006 and (wp & 0xFFFF) == 0:              # WM_ACTIVATE, WA_INACTIVE
+                self.away_evt.set()                               # the page waits on this to fold
             if msg == 0x0007 and self.edge:                       # WM_SETFOCUS: keys go to the page
                 _user32.SetFocus(self.edge)
                 return 0
@@ -1073,16 +1247,36 @@ class DesktopWidget:
         return bool(self.hwnd) and bool(_user32.IsWindow(self.hwnd)) and bool(_user32.IsWindow(self.edge))
 
     # ---------------------------------------------------------------- actions from the page
+    def fold_now(self):
+        """True when the user is looking at something else while the panel is open."""
+        fg = _user32.GetForegroundWindow()
+        return (self.view == "full" and fg != self.hwnd
+                and not (self.fg_at_show and fg == self.fg_at_show))
+
+    def wait_fold(self, timeout=10.0):
+        """Block until the widget loses the foreground while it is open. The page keeps one such
+        request hanging, so this costs nothing at all until the user actually clicks away."""
+        if self.view != "full":
+            return False
+        self.away_evt.wait(timeout)
+        self.away_evt.clear()
+        return self.fold_now()
+
     def set_view(self, view):
         if view not in VIEW_SIZES or not self.alive():
             return False
+        self.want_view = view                         # a running flight turns around at its next frame
         with self.lock:
+            self.want_view = None                     # this request takes over now
+            if self.view == view:
+                return True
             if self.view == "compact":
                 self._remember_anchor()
             if view == "compact":
                 self.fg_at_show = None
             self.view = view
-            self._place(view, activate=(view == "full"))
+            self.animating = True                     # claim it now: the guard must not jump the gun
+        threading.Thread(target=self._animate, args=(view, view == "full"), daemon=True).start()
         return True
 
     def drag(self):
@@ -1121,7 +1315,7 @@ class DesktopWidget:
             self.fg_at_show = _user32.GetForegroundWindow()
             _user32.ShowWindow(self.hwnd, 4)
             self.set_view("full")
-            self._focus_page()
+            threading.Timer(0.45, self._focus_page).start()
 
     def _focus_page(self):
         """The page takes key presses only after a click in it: click an empty spot of its margin."""
@@ -1155,12 +1349,15 @@ class DesktopWidget:
             time.sleep(0.5)
             tick += 1
             try:
-                if _user32.IsIconic(self.hwnd):
+                if _user32.IsIconic(self.hwnd):                  # Win+D / Show desktop put it down
                     _user32.ShowWindow(self.hwnd, 4)
+                    self._warm()                                 # ...and the page may have gone idle
                 fg = _user32.GetForegroundWindow()
                 if fg == self.hwnd:
                     self.fg_at_show = None                            # user is in the widget
+                    self.fg_lost_at = 0.0
                 elif self.view == "full" and self.fg_at_show and fg == self.fg_at_show:
+                    self.fg_lost_at = 0.0
                     _user32.SetWindowPos(self.hwnd, HWND_TOP, 0, 0, 0, 0,
                                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)   # stay visible
                 else:
@@ -1168,22 +1365,37 @@ class DesktopWidget:
                         if _user32.GetForegroundWindow() == self.hwnd:
                             pass                                      # got the focus while we waited
                         elif self.view == "full":                     # clicked away: collapse
-                            self.view = "compact"
-                            self.fg_at_show = None
-                            self._place("compact")
+                            # Wake the page's hanging fold request first: it shades the veil and
+                            # folds with the card's skin, which is what the animation is tuned
+                            # for. Only fold from here when the page stayed open (busy reload).
+                            now = time.time()
+                            if not self.fg_lost_at:
+                                self.fg_lost_at = now
+                                self.away_evt.set()
+                            elif now - self.fg_lost_at > 0.45:
+                                self.fg_lost_at = 0.0
+                                self.view = "compact"
+                                self.fg_at_show = None
+                                self.animating = True                 # claim it before the thread wakes
+                                threading.Thread(target=self._animate, args=("compact",),
+                                                 daemon=True).start()
                         else:
+                            self.fg_lost_at = 0.0
                             after = self._insert_after()
                             if after is not None:
                                 _user32.SetWindowPos(self.hwnd, after, 0, 0, 0, 0,
                                                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
                 with self.lock:
-                    if self._page_displaced():
+                    # Never re-place while a transition owns the geometry: doing it here used to
+                    # snap the window to its end size in the very tick that started the fold.
+                    if not self.animating and self._page_displaced():
+                        log(f"guard: page drifted from the window, re-placing {self.view}")
                         self._place(self.view)
-                if tick % 2 == 0 and self.view == "compact":
+                if tick % 2 == 0 and self.view == "compact" and not self.animating:
                     threading.Thread(target=self._publish_corners, args=self.page_rect(), daemon=True).start()
                 if tick % 20 == 0:
                     with self.lock:
-                        if self.view == "compact":
+                        if self.view == "compact" and not self.animating:
                             self._remember_anchor()
                             self._save_anchor()
             except Exception:
@@ -1202,12 +1414,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send(self, code, body, ctype="application/json"):
         data = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except OSError:
+            pass                                     # the page closed or dropped the request
 
     def _authorized(self):
         return secrets.compare_digest(self.headers.get("X-Token", ""), self.token)
@@ -1226,9 +1441,19 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(404, {"error": "no icon"})
         if self.path == "/api/ping":
             return self._send(200, {"ok": True})
+        if self.path.split("?", 1)[0] == "/api/view" and self._authorized():
+            # The page keeps one of these requests hanging while it is open and Python answers it
+            # the moment the widget is deactivated, so the page can fold itself the same way the
+            # collapse button does. No polling, no wake-ups while nothing happens.
+            w = self.widget
+            if not w:
+                return self._send(200, {"view": "", "fold": False})
+            fold = w.wait_fold() if "hold" in self.path else w.fold_now()
+            return self._send(200, {"view": w.view, "fold": fold})
         if self.path == "/api/state" and self._authorized():
             st = self.link.snapshot()
             st["view"] = self.widget.view if self.widget else "full"
+            st["pinned"] = bool(self.widget and self.widget.fg_at_show)   # summoned by shortcut
             return self._send(200, st)
         self._send(404, {"error": "not found"})
 
